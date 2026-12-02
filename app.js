@@ -11,10 +11,11 @@ import { GCal, syncCalendar, eventSig, hexId, insertEvent, eventsPath, CAL_SCOPE
 import { toMin, toHM, isoDow, routineOf, buildTimeline, taskEnd } from './timetable.js';
 import { CUR_TEMPLATE, parseCurriculum } from './curriculum.js';
 import { renderMd, plainPreview } from './md.js';
+import { decodePlan, preparePlan } from './planimport.js';
 
 applyTheme(cachedTheme()); // 화면이 그려지기 전에 저장된 색을 먼저 적용
 
-const APP_VERSION = '1.19.0';
+const APP_VERSION = '1.20.0';
 const BASE_TITLE = 'Planerr';
 const DEFAULT_STEPS = ['주제·범위 확정', '자료 조사·준비', '초안 작성', '수정·보완', '최종 점검'];
 const RING_C = 2 * Math.PI * 54;
@@ -53,6 +54,7 @@ const ui = {
   curDone: null,     // 끝냄 입력 중인 { cid, lid }
   curNote: null,     // 과제로 끝낸 레슨에 한 줄 남기기 { cid, lid }
   curLesson: null,   // 연 레슨 화면(레슨 id)
+  imp: null, impErr: '', impRaw: null, impBusy: false, impPrevView: 'day', snapShow: false, // Claude 계획 가져오기
   curEdit: null,     // 고치는 중인 레슨·단원 id
   curNew: false, curPaste: false, curTpl: false, curShowArch: false, curGuide: false, curGuideEdit: false,
   statMode: 'week',  // 기록 화면: 'week' | 'month'
@@ -2117,6 +2119,274 @@ function viewCurricula() {
   </section>`;
 }
 
+/* ───────── Claude 계획 가져오기 ─────────
+   Claude가 대화에서 짠 계획을 링크(#import=…)나 코드로 받아, 넣기 전에 항목별로 확인하고 고른 것만 넣음.
+   넣은 묶음은 meta/imports에 남겨 같은 계획을 두 번 넣지 않게 막고, 통째로 되돌릴 수 있게 함
+   저장: meta/imports.items = { 계획 id: { text(제목), at(넣은 시각), made: { tasks: [[날짜, 과제 id]], projects, curricula, routine, goals, areas }, undone, kept, o } } */
+const IMP_KEY = 'planner.import.v1';
+const allImports = () => listOfMap(store.data.meta.imports?.items);
+function setImports(list) {
+  const tm = mapPatch(store.data.meta.imports?.items, list);
+  if (tm) store.patch('meta', 'imports', { items: tm });
+}
+const hashStr = s => { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0; return h.toString(36); };
+const W_KO = ['월', '화', '수', '목', '금', '토', '일'];
+const dLabel = d => `${fmtMD(d)}(${W_KO[isoDow(parse(d)) - 1]})`;
+const daysText = days => { const s = [...(days || [])].sort(); return s.length === 7 ? '매일' : s.join(',') === '1,2,3,4,5' ? '월–금' : s.map(d => W_KO[d - 1]).join('·'); };
+
+// 링크로 열렸으면 주소에서 계획을 떼어 두고(새로 고침해도 다시 안 뜨게), 데이터가 준비되면 확인 화면을 엶
+function captureImportHash() {
+  const m = location.hash.match(/^#(?:import|plan)=(.+)$/);
+  if (!m) return;
+  try { sessionStorage.setItem(IMP_KEY, m[1]); } catch { /* 무시 */ }
+  ui.impRaw = m[1];
+  try { history.replaceState(null, '', location.pathname + location.search); } catch { /* 무시 */ }
+}
+async function openImport(raw, fromPaste = false) {
+  ui.impRaw = null;
+  try { sessionStorage.removeItem(IMP_KEY); } catch { /* 무시 */ }
+  try {
+    const src = fromPaste ? raw : `#import=${raw}`;
+    const plan = await decodePlan(src);
+    const id = str60(plan.id) || `h${hashStr(JSON.stringify(plan))}`;
+    const rec = allImports().find(x => x.id === id);
+    const R = routineOf(settings().routine);
+    ui.imp = preparePlan({ ...plan, id }, {
+      today: todayStr(), areas: areas(), defaultArea: defaultArea(),
+      tasksOn: d => getTasks(d), projects: activeProjects(), curricula: curActive(), routine: R.blocks, goals: getGoals(),
+      imported: rec ? { at: rec.at, undone: rec.undone } : null,
+    });
+    ui.impErr = '';
+  } catch (e) {
+    ui.imp = null; ui.impErr = e.message || String(e);
+  }
+  ui.impPrevView = ui.view === 'import' ? ui.impPrevView : ui.view;
+  ui.view = 'import';
+  render(); scrollTop();
+}
+const str60 = v => (typeof v === 'string' ? v.trim().slice(0, 60) : '');
+function maybeOpenImport() {
+  if (store.status.phase !== 'ready') return;
+  const raw = ui.impRaw || (() => { try { return sessionStorage.getItem(IMP_KEY); } catch { return null; } })();
+  if (raw && !ui.impBusy) { ui.impBusy = true; openImport(raw).finally(() => { ui.impBusy = false; }); }
+}
+
+const IMP_KIND = { task: '과제', project: '프로젝트', curriculum: '커리큘럼', routine: '반복 시간', goal: '반복 목표' };
+function impItemHtml(x, i) {
+  const d = x.data;
+  let main = '', sub = '';
+  if (x.kind === 'task') {
+    main = esc(d.text);
+    sub = [d.start ? `🕒 ${d.start}${d.end ? `–${d.end}` : ''}` : '', d.due ? `마감 ${fmtMD(d.due)}` : '', d.alarm ? `⏰ ${d.alarm}` : '', d.steps.length ? `단계 ${d.steps.length}개` : ''].filter(Boolean).join(' · ');
+    if (d.memo) sub += `${sub ? '<br>' : ''}${esc(d.memo.length > 140 ? `${d.memo.slice(0, 138)}…` : d.memo)}`;
+  } else if (x.kind === 'project') {
+    main = `${esc(d.name)}${d.deadline ? ` <small class="muted">마감 ${fmtMD(d.deadline)}</small>` : ''}`;
+    sub = d.steps.length ? `<ol class="imp-steps">${d.steps.map(s => `<li>${esc(s.text)}${s.date ? ` <small>${dLabel(s.date)}</small>` : ''}</li>`).join('')}</ol>${d.auto ? '<small class="muted">단계 날짜는 마감에서 거꾸로 자동 배치</small>' : ''}` : '<small class="muted">단계 없음</small>';
+  } else if (x.kind === 'curriculum') {
+    main = esc(d.name);
+    sub = [`레슨 ${d.lessons}개`, d.sections ? `단원 ${d.sections}개` : '', d.parsed.guide ? '안내 있음' : '', d.pace ? `주 ${d.pace}개` : ''].filter(Boolean).join(' · ');
+  } else if (x.kind === 'routine') {
+    main = `${esc(x.label)} <small class="muted">${daysText(d.days)} ${esc(d.start)}–${esc(d.end)}</small>`;
+    sub = x.area ? '' : '고정 일과(영역 없음)';
+  } else if (x.kind === 'goal') {
+    main = `${esc(d.text)} <small class="muted">${goalDesc(d)}</small>`;
+  }
+  const ai = x.area ? areaInfo(x.area) : null;
+  return `<li class="imp-item ${x.on ? '' : 'off'}">
+    <label class="imp-check"><input type="checkbox" data-change="imp-on" data-i="${i}" ${x.on ? 'checked' : ''} ${x.bad ? 'disabled' : ''} aria-label="${esc(x.label)} 넣기"></label>
+    <div class="imp-body"><div class="imp-main">${main}</div>
+      ${ai ? `<small class="area-tag" style="--ac:${ai.color}">${esc(x.makeKey && ui.imp.newAreas.find(n => n.key === x.makeKey)?.on ? `${ai.label} · ${ui.imp.newAreas.find(n => n.key === x.makeKey).text}` : x.areaLabel)}</small>` : ''}
+      ${sub ? `<div class="imp-sub">${sub}</div>` : ''}
+      ${x.warns.length ? `<ul class="imp-warns">${x.warns.map(w => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}</div>
+  </li>`;
+}
+
+function viewImport() {
+  const P = ui.imp;
+  if (!P) {
+    return `<section class="view"><header class="vhead plain"><div class="vtitle"><h1>Claude 계획 가져오기</h1></div></header>
+      <article class="card"><p class="imp-err">${esc(ui.impErr || '가져올 계획이 없습니다.')}</p><div class="btn-row"><button type="button" class="btn" data-action="imp-cancel">닫기</button></div></article></section>`;
+  }
+  const n = P.items.filter(x => x.on).length;
+  const tasks = P.items.map((x, i) => [x, i]).filter(([x]) => x.kind === 'task');
+  const byDate = new Map();
+  for (const [x, i] of tasks) { const d = x.data.date; if (!byDate.has(d)) byDate.set(d, []); byDate.get(d).push([x, i]); }
+  const others = ['project', 'curriculum', 'routine', 'goal'].map(k => [k, P.items.map((x, i) => [x, i]).filter(([x]) => x.kind === k)]).filter(([, l]) => l.length);
+  const imp = P.imported;
+  return `<section class="view imp-view">
+    <header class="vhead plain"><div class="vtitle"><h1>${esc(P.title)}</h1><span class="sub">Claude가 짠 계획 — 넣기 전에 확인하세요</span></div></header>
+    ${imp && !imp.undone ? `<div class="imp-banner warn">이 계획은 ${fmtMD(toDateStr(new Date(imp.at || 0)))}에 이미 넣었습니다. 다시 넣으면 같은 항목이 하나 더 생겨서 모두 꺼 두었습니다.</div>` : ''}
+    ${imp && imp.undone ? '<div class="imp-banner">예전에 넣었다가 되돌린 계획입니다.</div>' : ''}
+    ${P.note ? `<article class="card"><p class="imp-note">${esc(P.note)}</p></article>` : ''}
+    ${P.newAreas.length ? `<article class="card"><div class="card-head"><h2>새 세부 영역</h2></div>
+      <p class="muted small">계획에 아직 없는 세부 영역이 있습니다. 만들지 않으면 위 영역으로 넣습니다.</p>
+      <ul class="imp-list">${P.newAreas.map((a, i) => `<li class="imp-item ${a.on ? '' : 'off'}"><label class="imp-check"><input type="checkbox" data-change="imp-area" data-i="${i}" ${a.on ? 'checked' : ''}></label><div class="imp-body"><div class="imp-main">${esc(a.parentText)} · ${esc(a.text)} 만들기</div></div></li>`).join('')}</ul></article>` : ''}
+    ${byDate.size ? `<article class="card"><div class="card-head"><h2>과제</h2><span class="muted small">${tasks.length}개</span></div>
+      ${[...byDate.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([d, l]) => `<h3 class="imp-date">${dLabel(d)}${d === todayStr() ? ' · 오늘' : ''}<small class="muted">${getTasks(d).filter(t => !t.done).length ? ` 이미 ${getTasks(d).filter(t => !t.done).length}개 있음` : ''}</small></h3><ul class="imp-list">${l.map(([x, i]) => impItemHtml(x, i)).join('')}</ul>`).join('')}
+    </article>` : ''}
+    ${others.map(([k, l]) => `<article class="card"><div class="card-head"><h2>${IMP_KIND[k]}</h2></div><ul class="imp-list">${l.map(([x, i]) => impItemHtml(x, i)).join('')}</ul></article>`).join('')}
+    <div class="imp-actions"><button type="button" class="btn primary" data-action="imp-apply" ${n ? '' : 'disabled'}>고른 ${n}개 넣기</button><button type="button" class="btn" data-action="imp-cancel">넣지 않기</button></div>
+    <p class="muted small">넣은 뒤에도 설정 › Claude 계획에서 이 묶음을 통째로 되돌릴 수 있습니다.</p>
+  </section>`;
+}
+const toDateStr = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+function applyImport() {
+  const P = ui.imp;
+  if (!P) return;
+  const sel = P.items.filter(x => x.on && !x.bad);
+  if (!sel.length) return;
+  const made = { tasks: [], projects: [], curricula: [], routine: [], goals: [], areas: [] };
+  // 새 세부 영역(고른 것 중 실제로 쓰이는 것만)
+  const newId = {};
+  const used = new Set(sel.map(x => x.makeKey).filter(Boolean));
+  const mk = P.newAreas.filter(a => a.on && used.has(a.key));
+  if (mk.length) {
+    const list = areas(), add = mk.map(a => { const id = uid(); newId[a.key] = id; made.areas.push(id); return { id, text: a.text, parent: a.parent }; });
+    setAreas([...list, ...add]);
+  }
+  const areaOf = x => (x.makeKey && newId[x.makeKey]) || x.area;
+  // 과제: 날짜별로 한 번씩 저장
+  const byDate = new Map();
+  for (const x of sel.filter(y => y.kind === 'task')) {
+    const d = x.data, t = { id: uid(), text: d.text, area: areaOf(x), memo: d.memo, cue: d.cue, due: d.due, done: false, projectId: null, milestoneId: null };
+    if (d.start) { t.start = d.start; if (d.end) t.end = d.end; }
+    if (d.alarm) t.alarm = d.alarm;
+    if (d.steps.length) t.steps = d.steps.map(s => ({ id: uid(), text: s, done: false }));
+    if (!byDate.has(d.date)) byDate.set(d.date, []);
+    byDate.get(d.date).push(t);
+    made.tasks.push([d.date, t.id]);
+  }
+  for (const [d, l] of byDate) setTasks(d, [...getTasks(d), ...l]);
+  for (const x of sel.filter(y => y.kind === 'project')) {
+    const d = x.data, id = uid();
+    const milestones = d.auto ? distribute(d.start, d.deadline, 0, d.steps.map(s => s.text)) : d.steps.map(s => ({ id: uid(), title: s.text, due: s.date || '', done: false }));
+    store.set('projects', id, { name: d.name, area: areaOf(x), start: d.start, deadline: d.deadline, buffer: 0, archived: false, createdAt: Date.now(), milestones });
+    made.projects.push(id);
+  }
+  for (const x of sel.filter(y => y.kind === 'curriculum')) {
+    const d = x.data, id = uid(), list = d.parsed.items.map(it => ({ id: uid(), ...it }));
+    const tm = list.length ? mapPatch(null, list) : null;
+    store.patch('curricula', id, { name: d.name, area: areaOf(x), pace: d.pace, ...(d.lmin ? { lmin: d.lmin } : {}), created: Date.now(), ...(d.parsed.guide ? { guide: d.parsed.guide } : {}), ...(tm ? { lessons: tm } : {}) });
+    made.curricula.push(id);
+  }
+  const rts = sel.filter(y => y.kind === 'routine');
+  if (rts.length) {
+    const R = routineCopy();
+    for (const x of rts) { const id = uid(); R.blocks.push({ id, title: x.data.title, start: x.data.start, end: x.data.end, days: x.data.days, ...(x.area ? { area: areaOf(x) } : {}) }); made.routine.push(id); }
+    saveRoutine(R);
+  }
+  const gs = sel.filter(y => y.kind === 'goal');
+  if (gs.length) {
+    const add = gs.map(x => ({ id: uid(), text: x.data.text, area: areaOf(x), kind: x.data.kind, period: x.data.period, target: x.data.target }));
+    setGoals([...allGoals(), ...add]);
+    made.goals.push(...add.map(g => g.id));
+  }
+  const rest = allImports().filter(r => r.id !== P.id);
+  setImports([...rest, { id: P.id, text: P.title, at: Date.now(), made }]);
+  const first = [...byDate.keys()].sort()[0];
+  ui.imp = null;
+  ui.view = first ? 'day' : made.projects.length ? 'projects' : made.curricula.length ? 'curriculum' : 'day';
+  if (first) ui.day = first;
+  render(); scrollTop();
+  toast(`${sel.length}개를 넣었습니다. 설정 › Claude 계획에서 되돌릴 수 있습니다.`);
+}
+
+// 넣은 묶음 되돌리기: 이미 손댄 것(끝낸 과제, 끝낸 단계·레슨이 있는 프로젝트·커리큘럼)은 남김
+function undoImport(id) {
+  const rec = allImports().find(r => r.id === id);
+  if (!rec || rec.undone) return;
+  const m = rec.made || {};
+  let removed = 0, kept = 0;
+  const want = new Set((m.tasks || []).map(([, tid]) => tid));
+  for (const d of Object.keys(store.data.days)) {
+    const ts = getTasks(d), hit = ts.filter(t => want.has(t.id));
+    if (!hit.length) continue;
+    const drop = new Set(hit.filter(t => !t.done).map(t => t.id));
+    kept += hit.length - drop.size; removed += drop.size;
+    if (drop.size) setTasks(d, ts.filter(t => !drop.has(t.id)));
+  }
+  for (const pid of m.projects || []) {
+    const p = store.data.projects[pid];
+    if (!p) continue;
+    if ((p.milestones || []).some(x => x.done)) { kept++; continue; }
+    store.remove('projects', pid); removed++;
+  }
+  for (const cid of m.curricula || []) {
+    const c = curOf(cid);
+    if (!c) continue;
+    if (lessonsOf(c).some(l => l.done)) { kept++; continue; }
+    store.remove('curricula', cid); removed++;
+  }
+  if ((m.routine || []).length) {
+    const R = routineCopy(), ids = new Set(m.routine), n0 = R.blocks.length;
+    R.blocks = R.blocks.filter(b => !ids.has(b.id));
+    if (R.blocks.length !== n0) { removed += n0 - R.blocks.length; saveRoutine(R); }
+  }
+  if ((m.goals || []).length) {
+    const ids = new Set(m.goals);
+    removed += allGoals().filter(g => ids.has(g.id) && !g.archived).length;
+    setGoals(allGoals().map(g => (ids.has(g.id) ? { ...g, archived: true } : g)));
+  }
+  setImports(allImports().map(r => (r.id === id ? { ...r, undone: Date.now(), kept } : r)));
+  toast(`${removed}개를 되돌렸습니다.${kept ? ` 이미 진행한 ${kept}개는 남겼습니다.` : ''}`);
+}
+
+// Claude에게 붙여 줄 현황: 영역 이름, 반복 시간표·목표, 진행 중인 프로젝트·커리큘럼, 앞으로 14일 과제
+function planSnapshot() {
+  const t = todayStr(), L = [];
+  L.push(`[Planerr 현황] ${t} ${W_KO[isoDow(parse(t)) - 1]}요일 기준`);
+  const list = areas();
+  L.push('', '■ 영역 (계획의 area에는 이 이름을 씀. 세부 영역은 "영역 · 세부" 꼴)');
+  for (const a of topAreas(list)) { const subs = subAreas(list, a.id).map(x => x.text); L.push(`- ${a.text}${subs.length ? `: ${subs.join(', ')}` : ''}`); }
+  const R = routineOf(settings().routine);
+  if (R.blocks.length) {
+    L.push('', `■ 반복 시간표 (하루 ${R.dayStart}–${R.dayEnd})`);
+    for (const b of R.blocks) L.push(`- ${daysText(b.days)} ${b.start}–${b.end} ${blockName(b)} [${b.area ? areaInfo(b.area).full : '고정 일과'}]`);
+  }
+  const gs = getGoals();
+  if (gs.length) { L.push('', '■ 반복 목표'); gs.forEach(g => L.push(`- ${g.text} [${areaInfo(g.area).full}] ${goalDesc(g)}`)); }
+  const ps = activeProjects();
+  if (ps.length) {
+    L.push('', '■ 진행 중인 프로젝트');
+    for (const p of ps) {
+      const left = sortedMs(p).filter(x => !x.done);
+      L.push(`- ${p.name} [${areaInfo(itemArea(p)).full}]${p.deadline ? ` 마감 ${dLabel(p.deadline)}` : ''}${left.length ? ` — 남은 단계: ${left.slice(0, 6).map(x => `${x.title}${x.due ? `(${fmtMD(x.due)})` : ''}`).join(', ')}${left.length > 6 ? ` 외 ${left.length - 6}개` : ''}` : ' — 단계 모두 끝냄'}`);
+    }
+  }
+  const cs = curActive();
+  if (cs.length) {
+    L.push('', '■ 커리큘럼');
+    for (const c of cs) { const I = curInfo(c); L.push(`- ${c.name} [${areaInfo(c.area).full}] ${I.done}/${I.base}${I.pace ? `, 주 ${I.pace}개` : ''}${I.next ? `, 다음: ${I.next.text}` : ''}`); }
+  }
+  L.push('', '■ 앞으로 14일 과제 (끝낸 것 제외)');
+  for (let i = 0; i < 14; i++) {
+    const d = addDays(t, i), ts = getTasks(d).filter(x => !x.done), acts = dayRoutine(d).filter(isActivity);
+    const part = ts.map(x => `${x.text}${x.start ? ` ${x.start}${x.end ? `–${x.end}` : ''}` : ''}${x.due ? ` (마감 ${fmtMD(x.due)})` : ''} [${areaInfo(itemArea(x)).label}]`);
+    L.push(`${dLabel(d)}: ${part.length ? part.join(' / ') : '없음'}${acts.length ? `  · 활동 시간: ${acts.map(b => `${blockName(b)} ${b.start}`).join(', ')}` : ''}`);
+  }
+  const later = [];
+  for (const d of Object.keys(store.data.days).filter(d => d >= addDays(t, 14)).sort()) for (const x of getTasks(d).filter(y => !y.done)) later.push(`${dLabel(d)} ${x.text}`);
+  if (later.length) L.push('', `■ 그 뒤 과제: ${later.slice(0, 15).join(' / ')}${later.length > 15 ? ` 외 ${later.length - 15}개` : ''}`);
+  return L.join('\n');
+}
+
+function claudeCard() {
+  const recs = allImports().sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, 8);
+  return `<article class="card" id="claude-card">
+    <div class="card-head"><h2>Claude 계획</h2></div>
+    <p class="muted small">Claude와 계획을 이야기하면 Claude가 Planerr에 넣을 링크나 코드를 줍니다. 링크를 누르거나, 아래 칸에 붙여 넣으면 넣기 전에 항목별로 확인할 수 있습니다. 아이패드·아이폰에서 Claude 앱의 링크가 다른 창으로 열리면, 링크를 길게 눌러 복사한 뒤 여기 붙여 넣으세요.</p>
+    <div class="fields"><textarea id="imp-paste" rows="3" placeholder="Claude가 준 링크나 코드" aria-label="Claude 계획 링크나 코드"></textarea></div>
+    <div class="btn-row"><button type="button" class="btn primary" data-action="imp-paste">확인하기</button><button type="button" class="btn" data-action="snap-copy">현황 복사</button></div>
+    <p class="muted small">'현황 복사'는 영역 이름, 반복 시간표, 진행 중인 프로젝트, 앞으로 14일 과제를 글로 복사합니다. Claude에게 붙여 주면 이미 잡힌 일정을 피해서 계획을 짤 수 있습니다.</p>
+    ${ui.snapShow ? `<textarea class="code-box" rows="10" readonly aria-label="현황">${esc(planSnapshot())}</textarea>` : ''}
+    ${recs.length ? `<h3 class="imp-date">넣은 계획</h3><ul class="imp-recs">${recs.map(r => {
+      const m = r.made || {}, n = (m.tasks || []).length + (m.projects || []).length + (m.curricula || []).length + (m.routine || []).length + (m.goals || []).length;
+      return `<li><span><b>${esc(r.text)}</b><small class="muted">${toDateStr(new Date(r.at || 0)) === todayStr() ? '오늘' : fmtMD(toDateStr(new Date(r.at || 0)))} · ${n}개${r.undone ? ` · 되돌림${r.kept ? `(${r.kept}개 남김)` : ''}` : ''}</small></span>${r.undone ? '' : `<button type="button" class="btn sm" data-action="imp-undo" data-id="${esc(r.id)}">되돌리기</button>`}</li>`;
+    }).join('')}</ul>` : ''}
+  </article>`;
+}
+
 /* ───────── 시간표 ───────── */
 function timelineCard(date) {
   const R = routineOf(settings().routine), rec = dayRec(date), off = !!rec.routineOff;
@@ -2770,6 +3040,7 @@ function viewSettings() {
            <div class="btn-row"><button class="btn" data-action="logout">로그아웃</button></div>`
         : `<p class="muted small">Firebase 설정 전이라 이 기기에만 저장됩니다. 설정 안내(README)의 단계를 마치면 기기 간 연동이 켜지고, 그때 이 기기의 기록을 계정으로 옮길 수 있습니다.</p>`}
     </article>`, 'main'],
+    [claudeCard(), 'main'],
     [`<article class="card">
       <div class="card-head"><h2>과제</h2></div>
       <label class="check"><input type="checkbox" data-bind="meta|settings|autoCarry" data-key="meta|settings|autoCarry" ${settings().autoCarry === false ? '' : 'checked'}><span>못 끝낸 과제를 다음 날로 자동으로 넘기기 <small class="muted">(앱을 열 때 지난날 남은 과제를 오늘 목록 맨 아래로 옮김)</small></span></label>
@@ -2858,7 +3129,7 @@ function shell() {
   if (s.phase === 'loading' || s.phase === 'syncing') return center(`<p class="muted">불러오는 중…</p>`);
   if (s.phase === 'login') return viewAuth();
   const tabs = [['day', '오늘'], ['week', '주'], ['month', '달'], ['projects', '프로젝트'], ['curriculum', '커리큘럼'], ['stats', '기록'], ['timer', '타이머']];
-  const views = { day: viewDay, week: viewWeek, month: viewMonth, projects: viewProjects, curriculum: viewCurricula, stats: viewStats, timer: viewTimer, settings: viewSettings };
+  const views = { day: viewDay, week: viewWeek, month: viewMonth, projects: viewProjects, curriculum: viewCurricula, stats: viewStats, timer: viewTimer, settings: viewSettings, import: viewImport };
   return `<div class="layout">
     <header class="topbar">
       <span class="brand">Planerr</span>
@@ -3329,6 +3600,23 @@ const actions = {
     addLog(date, { text: b.title || '', area: b.area, min: toMin(b.end) - toMin(b.start), src: 'routine', rt: id });
     toast(`${blockName(b)} ${fmtDur(toMin(b.end) - toMin(b.start))}을 기록했습니다.`);
   },
+  // ── Claude 계획 가져오기
+  'imp-apply'() { applyImport(); },
+  'imp-cancel'() { ui.imp = null; ui.impErr = ''; ui.view = ui.impPrevView && ui.impPrevView !== 'import' ? ui.impPrevView : 'day'; render(); scrollTop(); },
+  'imp-paste'() {
+    const v = document.getElementById('imp-paste')?.value.trim();
+    if (!v) { document.getElementById('imp-paste')?.focus(); return; }
+    openImport(v, true);
+  },
+  'imp-undo'(el) {
+    const r = allImports().find(x => x.id === el.dataset.id);
+    if (!r || !confirm(`'${r.text}'에서 넣은 항목을 되돌릴까요? 이미 끝낸 과제나 진행한 프로젝트·커리큘럼은 남겨 둡니다.`)) return;
+    undoImport(r.id);
+  },
+  async 'snap-copy'() {
+    try { await navigator.clipboard.writeText(planSnapshot()); toast('현황을 복사했습니다. Claude와의 대화에 붙여 넣으세요.'); }
+    catch { ui.snapShow = true; render(); toast('복사가 막혀 있어 내용을 펼쳤습니다. 칸 안을 전부 선택해 복사해 주세요.'); }
+  },
   // ── 커리큘럼
   'cur-new'() { ui.curNew = true; render(); document.getElementById('nc-name')?.focus(); },
   'cur-new-cancel'() { ui.curNew = false; render(); },
@@ -3604,6 +3892,8 @@ const actions = {
 };
 
 const changeActions = {
+  'imp-on'(el) { const x = ui.imp?.items[Number(el.dataset.i)]; if (x && !x.bad) { x.on = el.checked; render(); } },
+  'imp-area'(el) { const a = ui.imp?.newAreas[Number(el.dataset.i)]; if (a) { a.on = el.checked; render(); } },
   'mt-area'(el) { mt.area = el.value; mtSave(); },
   'tarea'(el) { lsSet(LA_KEY, el.value); updateTask(el.dataset.date, el.dataset.id, { area: el.value }); },
   'parea'(el) { lsSet(LA_KEY, el.value); store.set('projects', el.dataset.id, { area: el.value }); },
@@ -3886,7 +4176,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 store.subscribe(reason => {
-  if (store.status.phase === 'ready') { syncTheme(); autoCarry(); }
+  if (store.status.phase === 'ready') { syncTheme(); autoCarry(); maybeOpenImport(); }
   if (reason === 'status' && store.status.phase === 'ready') { updateBadge(); return; }
   scheduleRender();
   pipRefresh();
@@ -3928,5 +4218,7 @@ if (mtRunning() && mt.endTime <= Date.now()) mtFinish(true); // 앱이 꺼진 �
 if (atRunning() && atm.endTime <= Date.now()) atFinish(true);
 cacheIds().then(ids => { cachedIds = ids; refreshPlayers(); }).catch(() => {});
 if (gcal.available && navigator.onLine) gcal.loadGis().catch(() => {}); // 버튼을 누르는 순간 바로 연결 창을 열 수 있게 미리 불러 둠
+captureImportHash();
+addEventListener('hashchange', () => { captureImportHash(); maybeOpenImport(); });
 render();
 store.init();

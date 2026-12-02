@@ -906,3 +906,28 @@ textarea.code-box { width: 100%; font-family: ui-monospace, SFMono-Regular, Menl
 .ct-title small { font-size: 12px; color: var(--accent); font-weight: 600; }
 .cur-next-title { border: 0; background: none; padding: 0; text-align: left; display: flex; flex-direction: column; min-width: 0; color: inherit; }
 .cur-guide-pre { margin: 0; }
+
+/* ── Claude 계획 가져오기 ── */
+.imp-view .card { margin-bottom: 0; }
+.imp-banner { border-radius: 12px; padding: 10px 14px; background: var(--surface-2); font-size: 14px; }
+.imp-banner.warn { background: color-mix(in srgb, var(--danger, #c4513d) 14%, var(--surface)); color: var(--text); border: 1px solid color-mix(in srgb, var(--danger, #c4513d) 40%, transparent); }
+.imp-note { margin: 0; white-space: pre-wrap; font-size: 14.5px; }
+.imp-date { font-size: 13.5px; margin: 12px 0 6px; color: var(--muted); font-weight: 700; display: flex; gap: 6px; align-items: baseline; }
+.imp-date:first-of-type { margin-top: 2px; }
+.imp-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.imp-item { display: flex; gap: 10px; align-items: flex-start; background: var(--surface-2); border-radius: 10px; padding: 8px 10px; }
+.imp-item.off { opacity: .55; }
+.imp-check { padding-top: 2px; }
+.imp-check input { width: 20px; height: 20px; }
+.imp-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.imp-main { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.imp-body .area-tag { align-self: flex-start; }
+.imp-sub { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.imp-steps { margin: 2px 0 0; padding-left: 1.3em; list-style: decimal; }
+.imp-warns { margin: 2px 0 0; padding: 0; list-style: none; font-size: 12.5px; color: var(--danger, #c4513d); }
+.imp-warns li::before { content: '⚠ '; }
+.imp-actions { display: flex; gap: 8px; flex-wrap: wrap; position: sticky; bottom: 10px; z-index: 5; background: color-mix(in srgb, var(--bg) 85%, transparent); padding: 8px; border-radius: 14px; backdrop-filter: blur(6px); }
+.imp-err { color: var(--danger, #c4513d); }
+.imp-recs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.imp-recs li { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: var(--surface-2); border-radius: 10px; padding: 8px 10px; }
+.imp-recs li > span { display: flex; flex-direction: column; min-width: 0; }
